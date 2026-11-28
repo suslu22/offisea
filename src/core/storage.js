@@ -46,6 +46,13 @@ export function newId() {
   return Array.from(a, (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
+// Büyük bir PDF'i her çizgide baştan yazmak zayıf cihazlarda belleği tüketir. Dosya baytları
+// değişmediyse yalnızca geri kalan veri (notlar, form, son sayfa) "<id>:notes" kaydına yazılır.
+// Anahtar bayt nesnesinin kendisidir (WeakMap: bellekte fazladan tutmaz); "rev" her tam yazımda değişir.
+const written = new WeakMap(); // ArrayBuffer → "id@rev"
+const notesKey = (id) => `${id}:notes`;
+const stamp = (id, rev) => `${id}@${rev || 0}`;
+
 /**
  * Belgeyi kaydeder. Klasör ve çöp kutusu bilgisi (folder, trashed) korunur; yeni belge için
  * `folder` verilebilir.
@@ -53,6 +60,8 @@ export function newId() {
 export async function saveDoc({ id, kind, title, data, size = 0, folder }) {
   const db = await openDb();
   const updated = Date.now();
+  const bytes = data && data.bytes && typeof data.bytes === 'object' ? data.bytes : null;
+  let rev;
   await tx(db, ['meta', 'data'], 'readwrite', (t) => {
     const metas = t.objectStore('meta');
     metas.get(id).onsuccess = (e) => {
@@ -61,10 +70,21 @@ export async function saveDoc({ id, kind, title, data, size = 0, folder }) {
       const f = folder !== undefined ? folder : old.folder;
       if (f) m.folder = f;
       if (old.trashed) m.trashed = old.trashed;
+      const store = t.objectStore('data');
+      if (bytes && e.target.result && written.get(bytes) === stamp(id, old.rev)) {
+        rev = old.rev;
+        const { bytes: _same, ...rest } = data;
+        store.put({ id: notesKey(id), rev: rev || 0, data: rest });
+      } else {
+        rev = updated;
+        store.put({ id, data });
+        store.delete(notesKey(id));
+      }
+      if (rev) m.rev = rev;
       metas.put(m);
     };
-    t.objectStore('data').put({ id, data });
   });
+  if (bytes) written.set(bytes, stamp(id, rev));
   requestPersistence();
   return updated;
 }
@@ -86,13 +106,17 @@ export async function updateMeta(id, patch) {
 
 export async function loadDoc(id) {
   const db = await openDb();
-  let meta, data;
+  let meta, data, notes;
   await tx(db, ['meta', 'data'], 'readonly', (t) => {
     t.objectStore('meta').get(id).onsuccess = (e) => { meta = e.target.result; };
     t.objectStore('data').get(id).onsuccess = (e) => { data = e.target.result; };
+    t.objectStore('data').get(notesKey(id)).onsuccess = (e) => { notes = e.target.result; };
   });
   if (!meta || !data) return null;
-  return { ...meta, data: data.data };
+  const merged = notes && notes.rev === (meta.rev || 0) ? { ...data.data, ...notes.data } : data.data;
+  // "rev"i olmayan eski kayıtlar ilk kayıtta tam yazılır (eski sürüm bayat notları geri getirmesin)
+  if (meta.rev && merged && merged.bytes && typeof merged.bytes === 'object') written.set(merged.bytes, stamp(id, meta.rev));
+  return { ...meta, data: merged };
 }
 
 /** Tüm belgeler (çöp kutusundakiler dahil; `trashed` alanıyla ayırt edilir), en yeni önce. */
@@ -111,6 +135,7 @@ export async function deleteDoc(id) {
   await tx(db, ['meta', 'data', 'text'], 'readwrite', (t) => {
     t.objectStore('meta').delete(id);
     t.objectStore('data').delete(id);
+    t.objectStore('data').delete(notesKey(id));
     t.objectStore('text').delete(id);
   });
 }

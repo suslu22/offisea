@@ -8,8 +8,9 @@ let plugin = null;
 let attached = false;
 let wanted = false;
 let nextId = 0;
-let on = true;
-try { on = localStorage.getItem(KEY) !== 'off'; } catch { /* depolama kapalı */ }
+// Deneniyor: bazı tabletlerde çizginin bir kısmı görünmüyor, bu yüzden varsayılan kapalı
+let on = false;
+try { on = localStorage.getItem(KEY) === 'on'; } catch { /* depolama kapalı */ }
 
 async function load() {
   if (!isNative()) return false;

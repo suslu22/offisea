@@ -206,6 +206,7 @@ export async function mountPdf(root, data, app) {
     const target = scale;
     try {
       if (!p.page) p.page = await pdf.getPage(p.num);
+      p.parsed = true; // pdf.js bu sayfanın verisini tutuyor (uzaklaşınca bırakılır)
       if (!p.vp1) {
         p.vp1 = p.page.getViewport({ scale: 1 });
         p.el.style.width = Math.floor(p.vp1.width * scale) + 'px';
@@ -358,6 +359,15 @@ export async function mountPdf(root, data, app) {
       if (vis.length) {
         const lo = vis[0].num - KEEP_PAGES, hi = vis[vis.length - 1].num + KEEP_PAGES;
         for (const p of pages) if ((p.num < lo || p.num > hi) && p.renderedScale) unrender(p);
+        // Uzun belgelerde pdf.js'in sayfa başına tuttuğu bellek birikmesin. Yakındaki sayfalarda
+        // tutulur, geri dönüşte yeniden okunmasın.
+        const spare = LITE ? 2 : 10;
+        for (const p of pages) {
+          if (p.parsed && !p.renderedScale && !p.task && (p.num < lo - spare || p.num > hi + spare)) {
+            p.page.cleanup();
+            p.parsed = false;
+          }
+        }
       }
       updateStatus();
     });
