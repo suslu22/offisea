@@ -45,7 +45,9 @@ function setStatus(text, kind = '') {
 }
 
 // Düşük donanımlı cihazlarda kayıt biraz daha seyrek ve tarayıcı boştayken yapılır (yazarken takılmasın).
-const scheduleSave = debounce(() => { if (LITE) whenIdle(() => saveNow()); else saveNow(); }, LITE ? 2500 : 1500);
+// Kalemle yazarken kayıt ertelenir: büyük bir PDF'i kaydetmek çizgiyi takıltır.
+const autoSave = () => { if (cur?.editor.writing?.()) scheduleSave(); else saveNow(); };
+const scheduleSave = debounce(() => { if (LITE) whenIdle(autoSave); else autoSave(); }, LITE ? 2500 : 1500);
 
 function markDirty() {
   if (!cur) return;

@@ -14,9 +14,10 @@ const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
  * @param {number} o.max
  * @param {boolean} [o.anchor=true]  Yakınlaştırmadan sonra odak noktası parmakların altında kalsın diye kaydır.
  * @param {boolean} [o.wheel=true]   Ctrl + tekerlek ile de yakınlaştır.
+ * @param {() => boolean} [o.canStart]  false dönerse iki parmak yok sayılır (ör. yazarken el ayası).
  * @param {() => void} [o.onStart]   Hareket başlarken (ör. süren sürüklemeyi iptal etmek için).
  */
-export function pinchZoom(scroller, { content, getZoom, setZoom, min, max, anchor = true, wheel = true, onStart }) {
+export function pinchZoom(scroller, { content, getZoom, setZoom, min, max, anchor = true, wheel = true, onStart, canStart }) {
   let g = null;
   let raf = 0;
   const dist = (t) => Math.hypot(t[0].clientX - t[1].clientX, t[0].clientY - t[1].clientY) || 1;
@@ -64,7 +65,7 @@ export function pinchZoom(scroller, { content, getZoom, setZoom, min, max, ancho
   }
 
   scroller.addEventListener('touchstart', (e) => {
-    if (e.touches.length === 2 && !g) {
+    if (e.touches.length === 2 && !g && (!canStart || canStart())) {
       begin(e.touches);
       if (e.cancelable) e.preventDefault();
     }

@@ -3,6 +3,7 @@
 // PDF olarak kaydedilirken saydam bir katman halinde sayfaya işlenir.
 import { h, icon, tbtn, tsep, clear, modal, toast } from '../core/ui.js';
 import { signaturePad } from './tools-ui.js';
+import * as pencal from '../core/pencal.js';
 import { FONT_CSS, METRICS, fontCss, wrapLines, loadScreenFonts } from './textlayout.js';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
@@ -10,7 +11,7 @@ const TEXT_FONT = FONT_CSS.sans;
 const PEN_COLORS = ['#111111', '#1a3fa8', '#b3261e', '#1e7a3a'];
 const HL_COLORS = ['#ffe94d', '#7cf27c', '#ff9ad5', '#7fd8ff'];
 const WIDTHS = [{ v: 1.2, label: 'İnce' }, { v: 2.4, label: 'Orta' }, { v: 4.5, label: 'Kalın' }];
-const MAX_ITEMS = 5000;
+const MAX_ITEMS = 50000; // elle yazılan notlarda her çizgi bir öğedir
 
 const uid = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
 const r1 = (n) => Math.round(n * 10) / 10;
@@ -224,6 +225,17 @@ export function createAnnotator({ pages, pagesEl, getSize, currentPage, initial,
     updateBar();
   };
 
+  /** Yeni çizim: tüm sayfaları yeniden kurmadan yalnızca eklenen öğe çizilir (hızlı el yazısı). */
+  const commitAdd = (it) => {
+    undo.push(items);
+    if (undo.length > 60) undo.shift();
+    redo.length = 0;
+    items = [...items, it];
+    onChange(items);
+    layerFor(pages[it.p]).append(itemSvg(it));
+    updateBar();
+  };
+
   // ---- Çizim ----------------------------------------------------------------------------------
   function layerFor(p) {
     if (!p.annotSvg) {
@@ -373,11 +385,77 @@ export function createAnnotator({ pages, pagesEl, getSize, currentPage, initial,
     const el = target && target.closest ? target.closest('.pdf-page') : null;
     return el ? pages[+el.dataset.num - 1] : null;
   };
-  const local = (p, e) => {
+  const local = (p, pt) => {
     const r = p.el.getBoundingClientRect();
     const { width, height } = getSize(p);
-    return [Math.max(0, Math.min(width, ((e.clientX - r.left) / r.width) * width)), Math.max(0, Math.min(height, ((e.clientY - r.top) / r.height) * height))];
+    return [Math.max(0, Math.min(width, ((pt.x - r.left) / r.width) * width)), Math.max(0, Math.min(height, ((pt.y - r.top) / r.height) * height))];
   };
+  const raw = (e) => ({ x: e.clientX, y: e.clientY });
+
+  /** Ekran noktasının altındaki sayfa (kalem düzeltmesinden sonraki noktaya göre). */
+  const pageAt = (pt) => pageOf(document.elementFromPoint(pt.x, pt.y));
+
+  // Silgi: sürükledikçe değdiği notları siler; bir sürükleme tek geri alma adımıdır
+  const segDist = (x, y, ax, ay, bx, by) => {
+    const dx = bx - ax, dy = by - ay;
+    const t = Math.max(0, Math.min(1, ((x - ax) * dx + (y - ay) * dy) / (dx * dx + dy * dy || 1)));
+    return Math.hypot(x - ax - t * dx, y - ay - t * dy);
+  };
+  function touchesItem(it, x, y, r) {
+    const b = bbox(it);
+    if (x < b.x - r || x > b.x + b.w + r || y < b.y - r || y > b.y + b.h + r) return false;
+    if (it.t !== 'ink') return true;
+    const q = it.pts, m = r + it.w / 2;
+    if (q.length === 2) return Math.hypot(x - q[0], y - q[1]) <= m;
+    for (let i = 2; i < q.length; i += 2) if (segDist(x, y, q[i - 2], q[i - 1], q[i], q[i + 1]) <= m) return true;
+    return false;
+  }
+  function eraseAt(e) {
+    const pt = pencal.correct(e);
+    const p = pageAt(pt);
+    if (!p) return;
+    const [x, y] = local(p, pt);
+    const r = (9 * getSize(p).width) / p.el.getBoundingClientRect().width; // ekranda 9 px
+    const gone = items.filter((it) => it.p === p.num - 1 && touchesItem(it, x, y, r));
+    if (!gone.length) return;
+    items = items.filter((it) => !gone.includes(it));
+    for (const it of gone) p.annotSvg?.querySelector(`[data-id="${CSS.escape(it.id)}"]`)?.remove();
+  }
+
+  // Süren kalem çizgisi ayrı bir tuvale yalnızca yeni parçası eklenerek çizilir: not katmanı (SVG)
+  // her harekette yeniden boyanmaz, zayıf tabletlerde yazı takılmaz. Parmak kalkınca SVG'ye eklenir.
+  let live = null, lastStroke = 0;
+  function liveStart(page, x, y) {
+    if (!live) {
+      live = document.createElement('canvas');
+      live.className = 'pdf-live';
+      document.body.append(live);
+    }
+    const box = pagesEl.parentElement.getBoundingClientRect(); // kaydırılan alan
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const w = Math.round(box.width * dpr), hh = Math.round(box.height * dpr);
+    if (live.width !== w || live.height !== hh) { live.width = w; live.height = hh; }
+    Object.assign(live.style, { left: box.left + 'px', top: box.top + 'px', width: box.width + 'px', height: box.height + 'px' });
+    const r = page.el.getBoundingClientRect();
+    const k = r.width / getSize(page).width;
+    const ctx = live.getContext('2d');
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, w, hh);
+    // Sayfa koordinatıyla çizilir
+    ctx.setTransform(dpr * k, 0, 0, dpr * k, dpr * (r.left - box.left), dpr * (r.top - box.top));
+    ctx.strokeStyle = penColor; ctx.lineWidth = penW; ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+    liveLine(ctx, x, y, x + 0.01, y);
+    return { ctx, rect: r };
+  }
+  function liveLine(ctx, ax, ay, bx, by) {
+    ctx.beginPath(); ctx.moveTo(ax, ay); ctx.lineTo(bx, by); ctx.stroke();
+  }
+  function liveClear() {
+    if (!live) return;
+    const ctx = live.getContext('2d');
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, live.width, live.height);
+  }
 
   let active = null; // devam eden çizim
   let downPt = null;
@@ -385,11 +463,23 @@ export function createAnnotator({ pages, pagesEl, getSize, currentPage, initial,
   function cancelActive() {
     if (!active) return;
     if (active.el) active.el.remove();
+    liveClear();
+    if (active.before && active.before !== items) { items = active.before; refreshAll(); }
     active = null;
   }
   const onDown = (e) => {
-    if (e.pointerType === 'touch') touches.add(e.pointerId);
-    if (touches.size > 1) { cancelActive(); return; } // iki parmak: yakınlaştırma
+    if (e.pointerType === 'touch') {
+      if (e.isPrimary) touches.clear(); // kaçan "pointerup" olaylarından kalanlar
+      touches.add(e.pointerId);
+    }
+    // Yeni bir birincil dokunuş geldiyse önceki çizimin "pointerup" olayı kaçmıştır
+    if (active && e.isPrimary && e.pointerId !== active.id) cancelActive();
+    if (active) {
+      // Hemen ardından gelen ikinci parmak yakınlaştırmadır; yazı sürerken değen el ayası yok sayılır
+      if (e.timeStamp - active.t0 < 180) cancelActive();
+      return;
+    }
+    if (touches.size > 1 && tool !== 'pen' && tool !== 'hl' && tool !== 'erase') return;
     if (e.button > 0) return;
     const p = pageOf(e.target);
     if (!tool) {
@@ -399,24 +489,27 @@ export function createAnnotator({ pages, pagesEl, getSize, currentPage, initial,
       select(g.dataset.id);
       return;
     }
-    if (!p) return;
-    const [x, y] = local(p, e);
-    if (tool === 'erase') {
-      const g = e.target.closest && e.target.closest('.ann-item');
-      if (g) commit(items.filter((it) => it.id !== g.dataset.id));
-      return;
-    }
     if (tool === 'text' || tool === 'tedit') { downPt = [e.clientX, e.clientY]; return; } // dokunup bırakınca eklenir (onUp)
     e.preventDefault();
-    const svg = layerFor(p);
+    const t0 = e.timeStamp;
+    if (tool === 'erase') {
+      active = { id: e.pointerId, t0, before: items };
+      eraseAt(e);
+      try { pagesEl.setPointerCapture(e.pointerId); } catch { /* yok say */ }
+      return;
+    }
+    const pt = pencal.correct(e);
+    const page = pageAt(pt) || p;
+    if (!page) return;
+    const [x, y] = local(page, pt);
+    const svg = layerFor(page);
     if (tool === 'pen') {
-      const el = svgEl('path', { d: inkPath([r1(x), r1(y)]), fill: 'none', stroke: penColor, 'stroke-width': penW, 'stroke-linecap': 'round', 'stroke-linejoin': 'round' });
-      svg.append(el);
-      active = { id: e.pointerId, p, el, pts: [r1(x), r1(y)] };
+      const { ctx, rect } = liveStart(page, x, y);
+      active = { id: e.pointerId, t0, p: page, ctx, rect, size: getSize(page), pts: [r1(x), r1(y)] };
     } else if (tool === 'hl') {
       const el = svgEl('rect', { x, y, width: 0, height: 0, fill: hlColor, 'fill-opacity': 0.45, class: 'ann-hl' });
       svg.append(el);
-      active = { id: e.pointerId, p, el, x0: x, y0: y, x, y };
+      active = { id: e.pointerId, t0, p: page, el, x0: x, y0: y, x, y };
     }
     try { pagesEl.setPointerCapture(e.pointerId); } catch { /* yok say */ }
   };
@@ -425,15 +518,20 @@ export function createAnnotator({ pages, pagesEl, getSize, currentPage, initial,
     e.preventDefault();
     const evs = e.getCoalescedEvents ? e.getCoalescedEvents() : [];
     for (const ev of evs.length ? evs : [e]) {
-      const [x, y] = local(active.p, ev);
+      if (tool === 'erase') { eraseAt(ev); continue; }
+      const pt = pencal.correct(ev);
       if (tool === 'pen') {
-        const n = active.pts.length;
-        if (Math.hypot(x - active.pts[n - 2], y - active.pts[n - 1]) < 0.6) continue;
-        active.pts.push(r1(x), r1(y));
-      } else { active.x = x; active.y = y; }
+        // Sayfanın yeri çizgi başında bir kez ölçülür
+        const { rect, size, pts, ctx } = active;
+        const x = Math.max(0, Math.min(size.width, ((pt.x - rect.left) / rect.width) * size.width));
+        const y = Math.max(0, Math.min(size.height, ((pt.y - rect.top) / rect.height) * size.height));
+        const ax = pts[pts.length - 2], ay = pts[pts.length - 1];
+        if (Math.hypot(x - ax, y - ay) < 0.35) continue;
+        pts.push(r1(x), r1(y));
+        liveLine(ctx, ax, ay, x, y);
+      } else { [active.x, active.y] = local(active.p, pt); }
     }
-    if (tool === 'pen') active.el.setAttribute('d', inkPath(active.pts));
-    else {
+    if (tool === 'hl') {
       const x0 = Math.min(active.x0, active.x), y0 = Math.min(active.y0, active.y);
       active.el.setAttribute('x', x0); active.el.setAttribute('y', y0);
       active.el.setAttribute('width', Math.abs(active.x - active.x0)); active.el.setAttribute('height', Math.abs(active.y - active.y0));
@@ -448,14 +546,14 @@ export function createAnnotator({ pages, pagesEl, getSize, currentPage, initial,
       const wasOpen = !!editor;
       if (editor) closeEditor(true);
       if (!p) return;
-      const [x, y] = local(p, e);
+      const [x, y] = local(p, raw(e));
       await openEditorAt(p, x, y, wasOpen);
       return;
     }
     if (tool === 'text' && e.type === 'pointerup' && !active) {
       const p = pageOf(e.target);
       if (!p || e.target.closest('.ann-sel')) return;
-      const [x, y] = local(p, e);
+      const [x, y] = local(p, raw(e));
       const r = await textDialog({ s: 14, c: penColor });
       if (!r) return;
       const it = { id: uid(), p: p.num - 1, t: 'text', x: r1(x), y: r1(Math.max(0, y - r.s * 0.6)), ...r };
@@ -467,14 +565,20 @@ export function createAnnotator({ pages, pagesEl, getSize, currentPage, initial,
     if (!active || e.pointerId !== active.id) return;
     const a = active;
     active = null;
-    a.el.remove();
-    if (e.type === 'pointercancel') return;
+    lastStroke = performance.now();
+    if (tool === 'erase') {
+      if (items !== a.before) { const next = items; items = a.before; commit(next); }
+      return;
+    }
+    a.el?.remove();
+    if (e.type === 'pointercancel') { liveClear(); return; }
     if (tool === 'pen') {
-      commit([...items, { id: uid(), p: a.p.num - 1, t: 'ink', pts: a.pts, c: penColor, w: penW }]);
+      commitAdd({ id: uid(), p: a.p.num - 1, t: 'ink', pts: a.pts, c: penColor, w: penW });
+      liveClear();
     } else if (tool === 'hl') {
       const w = Math.abs(a.x - a.x0), hh = Math.abs(a.y - a.y0);
       if (w < 3 || hh < 3) return;
-      commit([...items, { id: uid(), p: a.p.num - 1, t: 'hl', x: r1(Math.min(a.x0, a.x)), y: r1(Math.min(a.y0, a.y)), w: r1(w), h: r1(hh), c: hlColor }]);
+      commitAdd({ id: uid(), p: a.p.num - 1, t: 'hl', x: r1(Math.min(a.x0, a.x)), y: r1(Math.min(a.y0, a.y)), w: r1(w), h: r1(hh), c: hlColor });
     }
   };
   pagesEl.addEventListener('pointerdown', onDown);
@@ -642,6 +746,15 @@ export function createAnnotator({ pages, pagesEl, getSize, currentPage, initial,
     return b;
   };
   const opts = h('div', { class: 'annot-opts' });
+  // Tek sütunlu defter düzeni: renk, kalınlık ve kalibrasyon bu tuşun yanında açılan kutuda durur
+  const optsBtn = h('button', { class: 'tbtn ann-optsbtn', type: 'button', title: 'Renk ve kalınlık', 'aria-label': 'Renk ve kalınlık', 'aria-expanded': 'false' }, h('span', { class: 'ann-dot' }));
+  const showOpts = (on) => {
+    bar.classList.toggle('opts-open', on);
+    optsBtn.setAttribute('aria-expanded', on ? 'true' : 'false');
+    if (on) opts.style.top = optsBtn.getBoundingClientRect().top + 'px';
+  };
+  optsBtn.addEventListener('click', () => showOpts(!bar.classList.contains('opts-open')));
+  pagesEl.addEventListener('pointerdown', () => showOpts(false), true);
   const undoBtn = tbtn('undo', 'Geri al', () => { if (!undo.length) return; redo.push(items); items = undo.pop(); onChange(items); refreshAll(); updateBar(); });
   const redoBtn = tbtn('redo', 'Yinele', () => { if (!redo.length) return; undo.push(items); items = redo.pop(); onChange(items); refreshAll(); updateBar(); });
   bar.append(
@@ -649,13 +762,16 @@ export function createAnnotator({ pages, pagesEl, getSize, currentPage, initial,
     mk('pen', 'pen', 'Kalem'), mk('hl', 'highlight', 'Vurgula'), mk('text', 'textbox', 'Metin'),
     tbtn('signature', 'İmza', addSignature, { text: 'İmza', cls: 'tb-wide' }),
     mk('erase', 'eraser', 'Silgi'),
-    tsep(), opts, tsep(), undoBtn, redoBtn,
+    optsBtn, tsep(), opts, tsep(), undoBtn, redoBtn,
     h('div', { class: 'top-spacer' }),
-    tbtn('check', 'Bitti', () => toggleBar(false), { text: 'Bitti', cls: 'tb-wide tb-accent' }),
+    tbtn('check', 'Bitti', () => toggleBar(false), { text: 'Bitti', cls: 'tb-wide tb-accent ann-done' }),
   );
 
   function drawOpts() {
     clear(opts);
+    optsBtn.disabled = !tool || tool === 'tedit';
+    optsBtn.firstChild.style.background = tool === 'hl' ? hlColor : tool === 'pen' || tool === 'text' ? penColor : 'transparent';
+    if (optsBtn.disabled) showOpts(false);
     if (tool === 'tedit') {
       if (editor) editorOpts();
       else { opts.append(h('span', { class: 'annot-hint' }, 'Değiştirmek ya da silmek istediğiniz yazıya dokunun.')); bar.scrollLeft = 0; }
@@ -680,7 +796,23 @@ export function createAnnotator({ pages, pagesEl, getSize, currentPage, initial,
     }
     if (!tool) opts.append(h('span', { class: 'annot-hint' }, items.length ? 'Bir notu taşımak için üzerine dokunun.' : 'Bir araç seçin.'));
     if (tool === 'text') opts.append(h('span', { class: 'annot-hint' }, 'Metnin konacağı yere dokunun.'));
-    if (tool === 'erase') opts.append(h('span', { class: 'annot-hint' }, 'Silinecek nota dokunun.'));
+    if (tool === 'erase') opts.append(h('span', { class: 'annot-hint' }, 'Silmek için notların üzerinden geçin.'));
+    if (tool === 'pen' || tool === 'hl' || tool === 'erase') penOpts();
+  }
+  // Kapasitif kalem kayması: düzeltmeyi aç/kapat ve kalibre et
+  function penOpts() {
+    const done = pencal.isCalibrated();
+    if (done) {
+      const on = pencal.isEnabled();
+      const t = tbtn(on ? 'check' : 'close', 'Kalem kayması düzeltmesini aç / kapat', () => { pencal.setEnabled(!pencal.isEnabled()); drawOpts(); }, { text: on ? 'Düzeltme açık' : 'Düzeltme kapalı', cls: 'tb-wide' + (on ? ' on' : '') });
+      t.setAttribute('aria-pressed', on ? 'true' : 'false');
+      opts.append(t);
+    }
+    opts.append(tbtn('crop', 'Kalem kayıyorsa ekranı kalibre edin', async () => {
+      cancelActive();
+      if (await pencal.calibrate()) toast('Kalibrasyon kaydedildi. Ekranı çevirirseniz o yön için de bir kez yapın.', { timeout: 4500 });
+      drawOpts();
+    }, { text: done ? 'Yeniden kalibre et' : 'Kalem kayıyor mu? Kalibre et', cls: 'tb-wide' }));
   }
   function updateBar() {
     undoBtn.disabled = !undo.length;
@@ -691,10 +823,12 @@ export function createAnnotator({ pages, pagesEl, getSize, currentPage, initial,
     if (editor && t !== 'tedit') closeEditor(true);
     const was = tool;
     tool = t;
+    bar.dataset.tool = t || ''; // görünüm düzenleri yazı düzenlemede yatay çubuğa döner
+    showOpts(false);
     cancelActive();
     if (t) select(null);
     for (const [id, b] of Object.entries(toolBtns)) b.classList.toggle('on', id === t);
-    pagesEl.classList.toggle('annot-drawing', t === 'pen' || t === 'hl');
+    pagesEl.classList.toggle('annot-drawing', t === 'pen' || t === 'hl' || t === 'erase');
     pagesEl.classList.toggle('annot-tool', !!t);
     pagesEl.classList.toggle('annot-tedit', t === 'tedit');
     if (was === 'tedit' || t === 'tedit') for (const p of pages) if (p.renderedScale || p.annotSvg) drawPage(p);
@@ -712,12 +846,24 @@ export function createAnnotator({ pages, pagesEl, getSize, currentPage, initial,
     bar,
     toggleBar,
     isOpen: () => !bar.hidden,
+    /** Araç çubuğundaki "Kalem" kısayolu: tek dokunuşla yazmaya başla / bırak. */
+    togglePen() {
+      if (!bar.hidden && tool === 'pen') { toggleBar(false); return; }
+      bar.hidden = false;
+      setTool('pen');
+    },
+    /** Süren bir çizim ya da silme var mı (varken yakınlaştırma başlamaz). */
+    busy: () => !!active,
+    /** Yazı yazılıyor mu (son çizgiden kısa süre sonrasına kadar): otomatik kayıt bekler. */
+    writing: () => !!active || (lastStroke > 0 && performance.now() - lastStroke < 3000),
+    redrawBar: () => drawOpts(),
     drawPage,
     refreshAll,
     items: () => items,
     reset(next) { items = next; undo.length = 0; redo.length = 0; refreshAll(); updateBar(); },
     /** Geri tuşu: önce araç, sonra seçim, sonra çubuk kapanır. */
     back() {
+      if (pencal.cancelCalibration()) return true;
       if (editor) { closeEditor(true); return true; }
       if (tool) { setTool(null); return true; }
       if (selected) { select(null); return true; }
@@ -727,6 +873,9 @@ export function createAnnotator({ pages, pagesEl, getSize, currentPage, initial,
     /** Açık düzenleme kutusunu kaydedip kapatır (kaydetmeden önce). */
     flush() { if (editor) closeEditor(true); },
     destroy() {
+      pencal.cancelCalibration();
+      live?.remove();
+      live = null;
       pagesEl.removeEventListener('pointerdown', onDown);
       pagesEl.removeEventListener('pointermove', onMove);
       pagesEl.removeEventListener('pointerup', onUp);

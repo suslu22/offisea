@@ -149,12 +149,12 @@ export async function renderHome(view, { openFile, createNew, openDoc, installPr
   for (const kind of ['word', 'sheet', 'slides']) {
     const k = KINDS[kind];
     tiles.append(h('button', { class: `new-tile tile-${kind}`, type: 'button', onClick: () => createNew(kind) },
-      h('span', { class: 'tile-icon' }, icon(k.icon, 30)),
+      h('span', { class: 'tile-icon' }, icon(k.icon, 26)),
       h('span', { class: 'tile-label' }, `Yeni ${k.label.toLocaleLowerCase('tr')}`),
-      h('span', { class: 'tile-sub' }, k.long)));
+      h('span', { class: 'tile-sub' }, k.long.replace(/^.*\((.*)\)$/, '$1'))));
   }
   tiles.append(h('button', { class: 'new-tile tile-open', type: 'button', onClick: () => openFile() },
-    h('span', { class: 'tile-icon' }, icon('folder', 30)),
+    h('span', { class: 'tile-icon' }, icon('folder', 26)),
     h('span', { class: 'tile-label' }, 'Dosya aç'),
     h('span', { class: 'tile-sub' }, 'Word, Excel, PowerPoint, PDF')));
 
@@ -164,8 +164,11 @@ export async function renderHome(view, { openFile, createNew, openDoc, installPr
 
   const drop = h('div', { class: 'drop-hint' }, icon('upload', 18), h('span', null, isNative() || window.matchMedia('(pointer: coarse)').matches ? 'Telefonunuzdaki dosyaları açmak için “Dosya aç”a dokunun.' : 'Dosyaları bu pencereye sürükleyip bırakarak da açabilirsiniz.'));
 
+  const hour = new Date().getHours();
+  const hello = hour < 5 ? 'İyi geceler' : hour < 12 ? 'Günaydın' : hour < 18 ? 'İyi günler' : 'İyi akşamlar';
   const hero = h('section', { class: 'home-hero' },
-    h('h1', { class: 'home-title' }, 'Merhaba! Ne üzerinde çalışmak istersiniz?'),
+    h('h1', { class: 'home-title' }, hello),
+    h('p', { class: 'home-sub' }, 'Bugün ne yapıyoruz?'),
     tiles, tools, drop);
 
   if (installPrompt && installPrompt.available()) {

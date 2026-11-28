@@ -144,6 +144,14 @@ jobs:
           cache: gradle
       - run: npm ci --ignore-scripts
       - run: npm run android:sync
+      # main ve sürüm etiketi dışındaki derlemeler deneme sürümüdür: ayrı kimlik ve adla,
+      # kurulu Offisea'nın ve belgelerinin yanına kurulur.
+      - name: Deneme sürümü olarak adlandır
+        if: github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/tags/')
+        run: |
+          sed -i 's/applicationId "app.offisea.office"/&\n        applicationIdSuffix ".deneme"/' android/app/build.gradle
+          sed -i 's/>Offisea</>Offisea Deneme</g' android/app/src/main/res/values/strings.xml
+          grep -q 'applicationIdSuffix' android/app/build.gradle
       - name: APK derle
         working-directory: android
         env:

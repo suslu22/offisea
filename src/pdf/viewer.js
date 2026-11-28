@@ -7,6 +7,7 @@ import { pdfjs, loadPdfJs } from './pdfjs.js';
 import { h, tbtn, tsep, tselect, toast, clear, modal, popupMenu, askText, confirmBox } from '../core/ui.js';
 import { saveBlob, printElement, canPrint, isSafeUrl, openExternal } from '../core/platform.js';
 import { LITE, canvasDpr } from '../core/perf.js';
+import { getPref, setPref } from '../core/storage.js';
 import { pinchZoom } from '../core/pinch.js';
 import { createAnnotator, cleanAnnots, renderLayerPng, drawItems, isVectorItem, teditLines, textLines } from './annotate.js';
 import { textBlocks, sampleColors, loadScreenFonts } from './textlayout.js';
@@ -164,6 +165,18 @@ export async function mountPdf(root, data, app) {
     },
   });
   toolbar.after(annot.bar);
+
+  // ---- Görünüm düzeni: aynı araçlar, üç yerleşim (styles.css) --------------------------------------
+  const LAYOUTS = [['a', 'Sade kâğıt'], ['b', 'Büyük tuşlar'], ['c', 'Tablet defteri']];
+  const savedLayout = () => { const v = getPref('pdfLayout2', 'c'); return LAYOUTS.some(([id]) => id === v) ? v : 'c'; };
+  function setLayout(id) {
+    root.dataset.ui = id;
+    if (id === 'c') annot.toggleBar(true); // defterde araçlar hep yanda durur
+  }
+  function layoutMenu(anchor) {
+    popupMenu(anchor, [{ header: 'Görünüm' }, ...LAYOUTS.map(([id, label]) => ({ label, checked: root.dataset.ui === id, onClick: () => { setPref('pdfLayout2', id); setLayout(id); } }))]);
+  }
+  setLayout(savedLayout());
 
   function computeScale() {
     const avail = Math.max(100, scroller.clientWidth - 32);
@@ -778,7 +791,9 @@ export async function mountPdf(root, data, app) {
     zoomSel,
     tbtn('zoomIn', 'Yakınlaştır', () => zoomStep(1)),
     tsep(),
-    tbtn('pen', 'Düzenle: yazıları değiştir, not ekle, imzala', () => annot.toggleBar(!annot.isOpen()), { text: 'Düzenle', cls: 'tb-wide' }),
+    tbtn('pen', 'Kalemle yaz', () => annot.togglePen(), { text: 'Kalem', cls: 'tb-wide tb-accent' }),
+    tbtn('template', 'Görünümü değiştir', (e, b) => layoutMenu(b), { text: 'Görünüm', cls: 'tb-wide' }), // dikey tutuşta da ekranda kalsın
+    tbtn('textbox', 'Düzenle: yazıları değiştir, not ekle, imzala', () => annot.toggleBar(!annot.isOpen()), { text: 'Düzenle', cls: 'tb-wide' }),
     tbtn('pages', 'Sayfa işlemleri', (e, b) => pageMenu(b), { text: 'Sayfalar', cls: 'tb-wide' }),
     tsep(),
     tbtn('search', 'Ara (Ctrl+F)', openFind),
@@ -809,7 +824,7 @@ export async function mountPdf(root, data, app) {
   }, { passive: false });
 
   // İki parmakla yakınlaştırma (telefon / dokunmatik ekran)
-  pinchZoom(scroller, { content: () => pagesEl, getZoom: () => scale, setZoom: (z) => setZoom(Math.round(z * 100) / 100), min: 0.25, max: 4, wheel: false });
+  pinchZoom(scroller, { content: () => pagesEl, getZoom: () => scale, setZoom: (z) => setZoom(Math.round(z * 100) / 100), min: 0.25, max: 4, wheel: false, canStart: () => !annot.busy() });
 
   scroller.addEventListener('contextmenu', (e) => {
     const s = document.getSelection();
@@ -851,6 +866,7 @@ export async function mountPdf(root, data, app) {
       if (!findBar.hidden) { findBar.hidden = true; return true; }
       return annot.back();
     },
+    writing: () => annot.writing(),
     serialize: () => ({ bytes, annots: annot.items(), form: { ...formValues }, lastPage: currentPage() }),
     primaryExport: { label: 'PDF dosyasını kaydet', run: (title) => savePdf(title) },
     fileMenu: (title) => [
