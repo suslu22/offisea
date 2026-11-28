@@ -30,6 +30,8 @@ h1 { margin: 12px 0 4px; font-size: 30px; }
 .btn span { font-size: 13px; opacity: .85; }
 .btn.mine { border-color: #9feaff; box-shadow: 0 6px 20px #0b7fc255; }
 .btn:focus-visible, a:focus-visible { outline: 3px solid #38bde3; outline-offset: 2px; }
+.btn.trial { margin-top: 20px; color: inherit; background: transparent; border: 2px dashed var(--line); }
+.note { margin: 8px 0 0; color: var(--muted); font-size: 13px; }
 .links { margin: 20px 0 8px; font-size: 14px; color: var(--muted); }
 .links a { color: inherit; }
 details { margin-top: 16px; text-align: left; font-size: 14px; color: var(--muted); }
