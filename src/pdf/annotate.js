@@ -4,6 +4,7 @@
 import { h, icon, tbtn, tsep, clear, modal, toast } from '../core/ui.js';
 import { signaturePad } from './tools-ui.js';
 import * as pencal from '../core/pencal.js';
+import * as ink from '../core/ink.js';
 import { FONT_CSS, METRICS, fontCss, wrapLines, loadScreenFonts } from './textlayout.js';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
@@ -424,37 +425,78 @@ export function createAnnotator({ pages, pagesEl, getSize, currentPage, initial,
 
   // Süren kalem çizgisi ayrı bir tuvale yalnızca yeni parçası eklenerek çizilir: not katmanı (SVG)
   // her harekette yeniden boyanmaz, zayıf tabletlerde yazı takılmaz. Parmak kalkınca SVG'ye eklenir.
-  let live = null, lastStroke = 0;
+  // "desynchronized": destekleyen cihazda tuval ekran kuyruğunu beklemeden çizilir (daha az gecikme).
+  // İkinci tuvale yalnızca tahmin edilen kısa uç çizilir; her harekette silinip yenilenir.
+  let live = null, tip = null, tipBox = null, lastStroke = 0;
+  const liveCanvas = () => {
+    const c = document.createElement('canvas');
+    c.className = 'pdf-live';
+    document.body.append(c);
+    return c;
+  };
   function liveStart(page, x, y) {
-    if (!live) {
-      live = document.createElement('canvas');
-      live.className = 'pdf-live';
-      document.body.append(live);
-    }
+    if (!live) { live = liveCanvas(); tip = liveCanvas(); }
     const box = pagesEl.parentElement.getBoundingClientRect(); // kaydırılan alan
     const dpr = Math.min(2, window.devicePixelRatio || 1);
     const w = Math.round(box.width * dpr), hh = Math.round(box.height * dpr);
-    if (live.width !== w || live.height !== hh) { live.width = w; live.height = hh; }
-    Object.assign(live.style, { left: box.left + 'px', top: box.top + 'px', width: box.width + 'px', height: box.height + 'px' });
     const r = page.el.getBoundingClientRect();
     const k = r.width / getSize(page).width;
-    const ctx = live.getContext('2d');
-    ctx.setTransform(1, 0, 0, 1, 0, 0);
-    ctx.clearRect(0, 0, w, hh);
-    // Sayfa koordinatıyla çizilir
-    ctx.setTransform(dpr * k, 0, 0, dpr * k, dpr * (r.left - box.left), dpr * (r.top - box.top));
-    ctx.strokeStyle = penColor; ctx.lineWidth = penW; ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+    const [ctx, tipCtx] = [live, tip].map((c) => {
+      if (c.width !== w || c.height !== hh) { c.width = w; c.height = hh; }
+      Object.assign(c.style, { left: box.left + 'px', top: box.top + 'px', width: box.width + 'px', height: box.height + 'px' });
+      const g = c.getContext('2d', { desynchronized: true });
+      g.setTransform(1, 0, 0, 1, 0, 0);
+      g.clearRect(0, 0, w, hh);
+      // Sayfa koordinatıyla çizilir
+      g.setTransform(dpr * k, 0, 0, dpr * k, dpr * (r.left - box.left), dpr * (r.top - box.top));
+      g.strokeStyle = penColor; g.lineWidth = penW; g.lineCap = 'round'; g.lineJoin = 'round';
+      return g;
+    });
+    tipBox = null;
     liveLine(ctx, x, y, x + 0.01, y);
-    return { ctx, rect: r };
+    return { ctx, tipCtx, rect: r };
   }
+  function clearTip(ctx) {
+    if (tipBox) ctx.clearRect(...tipBox);
+    tipBox = null;
+  }
+  /** Kalemin gideceği tahmin edilen noktaya geçici uç (kaydedilmez). */
+  function drawTip(e) {
+    const { rect, size, pts, tipCtx } = active;
+    clearTip(tipCtx);
+    const next = e.getPredictedEvents ? e.getPredictedEvents() : [];
+    if (!next.length) return;
+    const pt = pencal.correct(next[next.length - 1]);
+    const x = ((pt.x - rect.left) / rect.width) * size.width, y = ((pt.y - rect.top) / rect.height) * size.height;
+    const ax = pts[pts.length - 2], ay = pts[pts.length - 1];
+    liveLine(tipCtx, ax, ay, x, y);
+    const m = penW + 2;
+    tipBox = [Math.min(ax, x) - m, Math.min(ay, y) - m, Math.abs(x - ax) + 2 * m, Math.abs(y - ay) + 2 * m];
+  }
+  /** Android'de çizgiyi yerel katman çizecekse kimliği; yoksa 0. */
+  function inkStart(page, e) {
+    if (!e.isPrimary) return null;
+    const r = page.el.getBoundingClientRect();
+    const box = pagesEl.parentElement.getBoundingClientRect();
+    const id = ink.begin({
+      clip: { left: Math.max(r.left, box.left), top: Math.max(r.top, box.top), right: Math.min(r.right, box.right), bottom: Math.min(r.bottom, box.bottom) },
+      color: penColor, width: (penW * r.width) / getSize(page).width,
+    });
+    return id ? { ink: id, rect: r } : null;
+  }
+  /** Not katmanı boyandıktan sonra yerel izi sil (arada çizgi kaybolup görünmesin). */
+  const inkEndSoon = (id) => requestAnimationFrame(() => requestAnimationFrame(() => ink.end(id)));
   function liveLine(ctx, ax, ay, bx, by) {
     ctx.beginPath(); ctx.moveTo(ax, ay); ctx.lineTo(bx, by); ctx.stroke();
   }
   function liveClear() {
-    if (!live) return;
-    const ctx = live.getContext('2d');
-    ctx.setTransform(1, 0, 0, 1, 0, 0);
-    ctx.clearRect(0, 0, live.width, live.height);
+    for (const c of [live, tip]) {
+      if (!c) continue;
+      const ctx = c.getContext('2d');
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.clearRect(0, 0, c.width, c.height);
+    }
+    tipBox = null;
   }
 
   let active = null; // devam eden çizim
@@ -463,6 +505,7 @@ export function createAnnotator({ pages, pagesEl, getSize, currentPage, initial,
   function cancelActive() {
     if (!active) return;
     if (active.el) active.el.remove();
+    ink.end(active.ink);
     liveClear();
     if (active.before && active.before !== items) { items = active.before; refreshAll(); }
     active = null;
@@ -504,8 +547,8 @@ export function createAnnotator({ pages, pagesEl, getSize, currentPage, initial,
     const [x, y] = local(page, pt);
     const svg = layerFor(page);
     if (tool === 'pen') {
-      const { ctx, rect } = liveStart(page, x, y);
-      active = { id: e.pointerId, t0, p: page, ctx, rect, size: getSize(page), pts: [r1(x), r1(y)] };
+      const draw = inkStart(page, e) || liveStart(page, x, y);
+      active = { id: e.pointerId, t0, p: page, ...draw, size: getSize(page), pts: [r1(x), r1(y)] };
     } else if (tool === 'hl') {
       const el = svgEl('rect', { x, y, width: 0, height: 0, fill: hlColor, 'fill-opacity': 0.45, class: 'ann-hl' });
       svg.append(el);
@@ -522,15 +565,16 @@ export function createAnnotator({ pages, pagesEl, getSize, currentPage, initial,
       const pt = pencal.correct(ev);
       if (tool === 'pen') {
         // Sayfanın yeri çizgi başında bir kez ölçülür
-        const { rect, size, pts, ctx } = active;
+        const { rect, size, pts, ctx } = active; // ctx yoksa çizgiyi yerel katman gösteriyor
         const x = Math.max(0, Math.min(size.width, ((pt.x - rect.left) / rect.width) * size.width));
         const y = Math.max(0, Math.min(size.height, ((pt.y - rect.top) / rect.height) * size.height));
         const ax = pts[pts.length - 2], ay = pts[pts.length - 1];
         if (Math.hypot(x - ax, y - ay) < 0.35) continue;
         pts.push(r1(x), r1(y));
-        liveLine(ctx, ax, ay, x, y);
+        if (ctx) liveLine(ctx, ax, ay, x, y);
       } else { [active.x, active.y] = local(active.p, pt); }
     }
+    if (tool === 'pen' && active.tipCtx) drawTip(e);
     if (tool === 'hl') {
       const x0 = Math.min(active.x0, active.x), y0 = Math.min(active.y0, active.y);
       active.el.setAttribute('x', x0); active.el.setAttribute('y', y0);
@@ -571,10 +615,11 @@ export function createAnnotator({ pages, pagesEl, getSize, currentPage, initial,
       return;
     }
     a.el?.remove();
-    if (e.type === 'pointercancel') { liveClear(); return; }
+    if (e.type === 'pointercancel') { ink.end(a.ink); liveClear(); return; }
     if (tool === 'pen') {
       commitAdd({ id: uid(), p: a.p.num - 1, t: 'ink', pts: a.pts, c: penColor, w: penW });
       liveClear();
+      if (a.ink) inkEndSoon(a.ink);
     } else if (tool === 'hl') {
       const w = Math.abs(a.x - a.x0), hh = Math.abs(a.y - a.y0);
       if (w < 3 || hh < 3) return;
@@ -797,7 +842,16 @@ export function createAnnotator({ pages, pagesEl, getSize, currentPage, initial,
     if (!tool) opts.append(h('span', { class: 'annot-hint' }, items.length ? 'Bir notu taşımak için üzerine dokunun.' : 'Bir araç seçin.'));
     if (tool === 'text') opts.append(h('span', { class: 'annot-hint' }, 'Metnin konacağı yere dokunun.'));
     if (tool === 'erase') opts.append(h('span', { class: 'annot-hint' }, 'Silmek için notların üzerinden geçin.'));
+    // Silgi ve vurgulayıcıda da görünür: yerel katman sorun çıkarırsa kalem seçmeden kapatılabilsin
+    if ((tool === 'pen' || tool === 'hl' || tool === 'erase') && ink.isSupported()) inkOpts();
     if (tool === 'pen' || tool === 'hl' || tool === 'erase') penOpts();
+  }
+  // Android: düşük gecikmeli kalem izini aç/kapat
+  function inkOpts() {
+    const on = ink.isEnabled();
+    const t = tbtn(on ? 'check' : 'close', 'Hızlı mürekkebi aç / kapat', () => { ink.setEnabled(!ink.isEnabled()); drawOpts(); }, { text: on ? 'Hızlı mürekkep açık' : 'Hızlı mürekkep kapalı', cls: 'tb-wide' + (on ? ' on' : '') });
+    t.setAttribute('aria-pressed', on ? 'true' : 'false');
+    opts.append(t);
   }
   // Kapasitif kalem kayması: düzeltmeyi aç/kapat ve kalibre et
   function penOpts() {
@@ -826,6 +880,7 @@ export function createAnnotator({ pages, pagesEl, getSize, currentPage, initial,
     bar.dataset.tool = t || ''; // görünüm düzenleri yazı düzenlemede yatay çubuğa döner
     showOpts(false);
     cancelActive();
+    ink.use(t === 'pen');
     if (t) select(null);
     for (const [id, b] of Object.entries(toolBtns)) b.classList.toggle('on', id === t);
     pagesEl.classList.toggle('annot-drawing', t === 'pen' || t === 'hl' || t === 'erase');
@@ -841,6 +896,7 @@ export function createAnnotator({ pages, pagesEl, getSize, currentPage, initial,
   }
   updateBar();
   drawOpts();
+  ink.ready().then((ok) => { if (ok) drawOpts(); });
 
   return {
     bar,
@@ -874,7 +930,9 @@ export function createAnnotator({ pages, pagesEl, getSize, currentPage, initial,
     flush() { if (editor) closeEditor(true); },
     destroy() {
       pencal.cancelCalibration();
+      ink.use(false);
       live?.remove();
+      tip?.remove();
       live = null;
       pagesEl.removeEventListener('pointerdown', onDown);
       pagesEl.removeEventListener('pointermove', onMove);

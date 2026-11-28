@@ -27,6 +27,9 @@ export const isCalibrated = () => !!data[mode()];
 export const isEnabled = () => data.on;
 export function setEnabled(on) { data.on = !!on; save(); }
 
+/** Bu tutuş yönünde uygulanan 9 kayma değeri; düzeltme yoksa null. */
+export const grid = () => (data.on ? data[mode()] : null);
+
 /** İşaretçi olayının düzeltilmiş ekran koordinatı. Fare hiçbir zaman düzeltilmez. */
 export function correct(e) {
   const pts = data.on && e.pointerType !== 'mouse' ? data[mode()] : null;

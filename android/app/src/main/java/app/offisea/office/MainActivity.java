@@ -14,6 +14,7 @@ public class MainActivity extends BridgeActivity {
         UpdateStore.prepareOnLaunch(this);
         registerPlugin(PrintPlugin.class);
         registerPlugin(UpdaterPlugin.class);
+        registerPlugin(InkPlugin.class);
         super.onCreate(savedInstanceState);
         // WebView sertleştirme: uygulama içeriği Capacitor'ın yerel sunucusundan gelir;
         // doğrudan dosya/içerik erişimi, konum ve otomatik pencere açma gerekmez.
