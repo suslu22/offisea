@@ -29,6 +29,8 @@ export function setEnabled(on) { data.on = !!on; save(); }
 
 /** Bu tutuş yönünde uygulanan 9 kayma değeri; düzeltme yoksa null. */
 export const grid = () => (data.on ? data[mode()] : null);
+/** İki yönün değerleri birden (yerel PDF ekranı döndürülebilir); düzeltme kapalıysa null. */
+export const grids = () => (data.on ? { yatay: data.yatay, dikey: data.dikey } : null);
 
 /** İşaretçi olayının düzeltilmiş ekran koordinatı. Fare hiçbir zaman düzeltilmez. */
 export function correct(e) {

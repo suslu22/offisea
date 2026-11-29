@@ -11,6 +11,7 @@ import { getPref, setPref } from '../core/storage.js';
 import { pinchZoom } from '../core/pinch.js';
 import { createAnnotator, cleanAnnots, renderLayerPng, drawItems, isVectorItem, teditLines, textLines } from './annotate.js';
 import { textBlocks, sampleColors, loadScreenFonts } from './textlayout.js';
+import * as pdfnative from '../core/pdfnative.js';
 
 const loadTools = () => import('./tools.js');
 // Telefonlarda sayfa başına tuval belleği sınırlı tutulur; bellekte daha az sayfa kalır.
@@ -801,7 +802,7 @@ export async function mountPdf(root, data, app) {
     zoomSel,
     tbtn('zoomIn', 'Yakınlaştır', () => zoomStep(1)),
     tsep(),
-    tbtn('pen', 'Kalemle yaz', () => annot.togglePen(), { text: 'Kalem', cls: 'tb-wide tb-accent' }),
+    tbtn('pen', 'Kalemle yaz', () => startPen(), { text: 'Kalem', cls: 'tb-wide tb-accent' }),
     tbtn('template', 'Görünümü değiştir', (e, b) => layoutMenu(b), { text: 'Görünüm', cls: 'tb-wide' }), // dikey tutuşta da ekranda kalsın
     tbtn('textbox', 'Düzenle: yazıları değiştir, not ekle, imzala', () => annot.toggleBar(!annot.isOpen()), { text: 'Düzenle', cls: 'tb-wide' }),
     tbtn('pages', 'Sayfa işlemleri', (e, b) => pageMenu(b), { text: 'Sayfalar', cls: 'tb-wide' }),
@@ -871,8 +872,79 @@ export async function mountPdf(root, data, app) {
   if (data.lastPage > 1 && data.lastPage <= n) requestAnimationFrame(() => gotoPage(data.lastPage));
   setTimeout(() => scroller.focus({ preventScroll: true }), 50);
 
+  // ---- Yerel PDF ve kalem ekranı (Android) -------------------------------------------------------
+  let nativePen = false;
+  async function startPen() {
+    if (nativePen) return;
+    // Parolalı PDF yerel ekranda açılamaz
+    if (!password && await pdfnative.ready()) {
+      nativePen = true;
+      // Büyük dosyanın kopyalanması birkaç saniye sürebilir
+      const done = app.busy ? app.busy('Kalem ekranı açılıyor…') : () => {};
+      try {
+        await openNative();
+        return;
+      } catch (err) {
+        nativePen = false;
+        console.warn('Yerel PDF ekranı açılamadı', err);
+        toast('Yerel kalem ekranı açılamadı; normal kalem kullanılıyor.');
+      } finally { done(); }
+    }
+    if (!destroyed) annot.togglePen();
+  }
+  async function openNative() {
+    annot.flush();
+    annot.idle();
+    const sizes = new Map();
+    const sizeOf = async (i) => {
+      if (!sizes.has(i)) sizes.set(i, (await pdf.getPage(i + 1)).getViewport({ scale: 1 }));
+      return sizes.get(i);
+    };
+    // Kalem ve vurgu yerel çizilir; metin, imza ve yazı düzenlemeleri sayfa başına resim olarak gider
+    const items = annot.items();
+    const others = new Map();
+    for (const it of items) {
+      if (it.t === 'ink' || it.t === 'hl') continue;
+      if (!others.has(it.p)) others.set(it.p, []);
+      others.get(it.p).push(it);
+    }
+    const overlays = [];
+    for (const [p, list] of others) {
+      const vp = await sizeOf(p);
+      overlays.push({ p, png: pdfnative.toBase64(await renderLayerPng(list, vp.width, vp.height)) });
+    }
+    let queue = Promise.resolve(); // değişiklikler geliş sırasıyla uygulanır
+    const onChange = (e) => {
+      queue = queue.then(async () => {
+        const added = [];
+        for (const a of e.added || []) {
+          if (!(a.p >= 0 && a.p < n)) continue;
+          // Yerel ekranın sayfa boyutu tam sayıya yuvarlıdır; pdf.js boyutuna ölçeklenir
+          const vp = await sizeOf(a.p);
+          const kx = vp.width / a.pw, ky = vp.height / a.ph;
+          added.push({ id: a.id, p: a.p, t: 'ink', pts: a.pts.map((v, i) => Math.round(v * (i % 2 ? ky : kx) * 10) / 10), c: a.c, w: a.w });
+        }
+        if (!destroyed) annot.applyExternal({ added: cleanAnnots(added, n), removed: e.removed, restored: e.restored });
+      }).catch((err) => console.warn('Çizgi kaydedilemedi', err));
+    };
+    const onClosed = ({ page }) => {
+      nativePen = false;
+      queue.then(() => { if (!destroyed) gotoPage(page + 1); });
+    };
+    const res = await pdfnative.open({
+      bytes, page: currentPage() - 1, items: items.filter((it) => it.t === 'ink' || it.t === 'hl'), overlays, onChange, onClosed,
+    });
+    // Sayfa oranı pdf.js ile uyuşmuyorsa çizim kayar: yerel ekran kullanılmaz
+    const vp = await sizeOf(res.page);
+    if (destroyed || res.pageCount !== n || Math.abs((res.pageWidth / res.pageHeight) / (vp.width / vp.height) - 1) > 0.01) {
+      pdfnative.close();
+      throw new Error('Sayfa ölçüleri uyuşmuyor');
+    }
+  }
+
   return {
     onBackButton: () => {
+      if (nativePen) { pdfnative.close(); return true; }
       if (!findBar.hidden) { findBar.hidden = true; return true; }
       return annot.back();
     },
@@ -895,6 +967,7 @@ export async function mountPdf(root, data, app) {
     ],
     destroy() {
       destroyed = true;
+      if (nativePen) pdfnative.close();
       annot.destroy();
       io.disconnect();
       ro.disconnect();

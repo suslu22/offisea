@@ -237,6 +237,22 @@ export function createAnnotator({ pages, pagesEl, getSize, currentPage, initial,
     updateBar();
   };
 
+  // Yerel PDF ekranından gelen değişiklikler. Silinenler saklanır ki "geri al" aynen geri getirsin.
+  const trash = new Map();
+  function applyExternal({ added = [], removed = [], restored = [] }) {
+    if (removed.length) {
+      const ids = new Set(removed);
+      const gone = items.filter((x) => ids.has(x.id));
+      for (const it of gone) trash.set(it.id, it);
+      if (gone.length) commit(items.filter((x) => !ids.has(x.id)));
+    }
+    for (const id of restored) {
+      const it = trash.get(id);
+      if (it && !byId(id)) commitAdd(it);
+    }
+    for (const it of added) commitAdd(it);
+  }
+
   // ---- Çizim ----------------------------------------------------------------------------------
   function layerFor(p) {
     if (!p.annotSvg) {
@@ -916,6 +932,9 @@ export function createAnnotator({ pages, pagesEl, getSize, currentPage, initial,
     drawPage,
     refreshAll,
     items: () => items,
+    applyExternal,
+    /** Seçili aracı bırakır (yerel ekran açılırken). */
+    idle() { setTool(null); select(null); },
     reset(next) { items = next; undo.length = 0; redo.length = 0; refreshAll(); updateBar(); },
     /** Geri tuşu: önce araç, sonra seçim, sonra çubuk kapanır. */
     back() {
